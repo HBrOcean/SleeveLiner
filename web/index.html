@@ -386,6 +386,7 @@ img{display:block;max-width:100%}
       <div class="bench reveal" style="margin-top:34px">
         <div class="dropzone" id="dropzone">
           <input type="file" id="fileInput" accept=".mp3,.flac,.m4a,.ogg,.opus,.oga,audio/*" multiple hidden>
+          <input type="file" id="dirInput" webkitdirectory directory multiple hidden>
           <svg viewBox="0 0 48 48" width="34" height="34" aria-hidden="true"><rect x="6.5" y="6.5" width="35" height="35" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="24" cy="24" r="9.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="24" cy="24" r="2.4" fill="currentColor"/></svg>
           <div>
             <p class="dz-title" id="dzTitle">拖入音频文件</p>
@@ -406,7 +407,9 @@ img{display:block;max-width:100%}
               </select>
             </label>
             <label class="tol"><input type="checkbox" id="forceInput"> 覆盖已有</label>
+            <button class="btn btn-small btn-ghost" type="button" id="dirPick">选择文件夹</button>
             <button class="btn btn-small btn-solid" type="button" id="enrichAll" disabled>补全全部</button>
+            <button class="btn btn-small btn-ghost" type="button" id="exportAll" disabled>全部导出</button>
             <button class="btn btn-small btn-ghost" type="button" id="clearAll" disabled>清空</button>
           </div>
         </div>
@@ -1434,7 +1437,7 @@ async function resolveCover(idn, durSec, tolMs, wantCover, logFn){
 /* ================================================================
    6. 状态与渲染
    ================================================================ */
-const state = {tracks: [], sel: null, tol: 5, force: false, busy: false};
+const state = {tracks: [], sel: null, tol: 5, force: false, busy: false, exporting: false};
 function selected(){ return state.tracks.find(t => t.id === state.sel) || null; }
 function log(track, msg, kind){
   track.log.push({t: nowTime(), msg, kind: kind || ''});
@@ -1583,11 +1586,16 @@ function updateToolbar(){
   const has = state.tracks.length > 0;
   $('#workGrid').hidden = !has;
   $('#benchEmpty').hidden = has;
-  $('#enrichAll').disabled = !has || state.busy;
-  $('#clearAll').disabled = !has || state.busy;
+  const lock = state.busy || state.exporting;
+  $('#enrichAll').disabled = !has || lock;
+  $('#clearAll').disabled = !has || lock;
+  $('#dirPick').disabled = lock;
+  const exportable = state.tracks.some(exportableOf);
+  $('#exportAll').disabled = !exportable || lock;
   $('#fileCount').textContent = state.tracks.length + ' 个文件';
   $('#doneCount').textContent = state.tracks.filter(t => t.status === 'done').length + ' 已补全';
   $('#enrichAll').textContent = state.busy ? '处理中…' : '补全全部';
+  $('#exportAll').textContent = state.exporting ? '导出中…' : '全部导出';
   const dz = $('#dropzone');
   dz.classList.toggle('compact', has);
   $('#dzTitle').textContent = has ? '继续拖入音频文件' : '拖入音频文件';
@@ -1636,9 +1644,12 @@ function applyParsed(track, parsed){
   if (parsed.duration) track.duration = parsed.duration;
 }
 async function addFiles(fileList){
-  const files = Array.from(fileList || []).filter(f => AUDIO_EXTS.includes(extOf(f.name)));
-  const skipped = Array.from(fileList || []).length - files.length;
-  if (skipped > 0) toast('已跳过 ' + skipped + ' 个不支持的文件');
+  const all = Array.from(fileList || []);
+  const known = new Set(state.tracks.map(t => t.name + ':' + t.size));
+  const files = all.filter(f => AUDIO_EXTS.includes(extOf(f.name)) && !known.has(f.name + ':' + f.size));
+  const skipped = all.length - files.length;
+  if (skipped > 0) toast('已跳过 ' + skipped + ' 个不支持或重复的文件');
+  const fromFolder = files.filter(f => f.webkitRelativePath).length > 0;
   for (const file of files){
     const ext = extOf(file.name);
     const track = {
@@ -1666,6 +1677,7 @@ async function addFiles(fileList){
     state.tracks.push(track);
     if (!state.sel) state.sel = track.id;
   }
+  if (fromFolder && files.length) toast('已从文件夹导入 ' + files.length + ' 个音频');
   renderAll();
 }
 function setCover(track, cover){
@@ -1873,21 +1885,43 @@ function download(blob, name){
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
-function exportTrack(t){
-  if (t.demo || !t.raw){ toast('示例数据没有真实音频，无法导出'); return; }
+function exportTrack(t, silent){
+  if (t.demo || !t.raw){ if (!silent) toast('示例数据没有真实音频，无法导出'); return false; }
   try{
     if (t.ext === '.mp3'){
       download(new Blob([writeMP3(t)], {type: 'audio/mpeg'}), baseName(t.name) + ' [SL].mp3');
-      toast('已导出 MP3（ID3v2.4）');
+      if (!silent) toast('已导出 MP3（ID3v2.4）');
+      return true;
     } else if (t.ext === '.flac'){
       download(new Blob([writeFLAC(t)], {type: 'audio/flac'}), baseName(t.name) + ' [SL].flac');
-      toast('已导出 FLAC（VorbisComment + Picture）');
+      if (!silent) toast('已导出 FLAC（VorbisComment + Picture）');
+      return true;
     } else {
-      toast('浏览器版暂不支持写回该容器');
+      if (!silent) toast('浏览器版暂不支持写回该容器');
+      return false;
     }
   }catch(e){
-    toast('导出失败：' + e.message);
+    if (!silent) toast('导出失败：' + e.message);
+    return false;
   }
+}
+function exportableOf(t){
+  return !t.demo && t.raw && t.status === 'done' && (t.ext === '.mp3' || t.ext === '.flac');
+}
+async function exportAll(){
+  if (state.exporting) return;
+  const list = state.tracks.filter(exportableOf);
+  if (!list.length){ toast('没有已补全的可写文件（MP3 / FLAC），先执行补全'); return; }
+  state.exporting = true;
+  renderAll();
+  let ok = 0;
+  for (const t of list){
+    if (exportTrack(t, true)) ok++;
+    await new Promise(r => setTimeout(r, 350));
+  }
+  state.exporting = false;
+  renderAll();
+  toast('已导出 ' + ok + ' / ' + list.length + ' 个文件；若浏览器拦截，请允许本站多文件下载');
 }
 
 /* ================================================================
@@ -2179,6 +2213,13 @@ function bind(){
     await addFiles(e.target.files);
     fileInput.value = '';
   });
+  const dirInput = $('#dirInput');
+  $('#dirPick').addEventListener('click', () => dirInput.click());
+  dirInput.addEventListener('change', async e => {
+    await addFiles(e.target.files);
+    dirInput.value = '';
+  });
+  $('#exportAll').addEventListener('click', exportAll);
   const dz = $('#dropzone');
   ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => {
     e.preventDefault();
