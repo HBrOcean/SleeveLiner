@@ -514,7 +514,7 @@ img{display:block;max-width:100%}
       </div>
 
       <p class="missing-line" style="margin-top:14px">
-        数据源：歌词 <b>LRCLIB</b> · 封面 <b>iTunes</b>。浏览器受 CORS 限制，国内曲库的封面可能缺失，可手动上传图片补齐。
+        数据源：歌词 <b>LRCLIB</b>（精确接口 → 搜索兜底） · 封面 <b>iTunes</b>。查询结果内存缓存 6 小时，批量处理 3 路并发；浏览器受 CORS 限制，国内曲库的封面可能缺失，可手动上传图片补齐。
       </p>
     </div>
   </section>
@@ -537,7 +537,7 @@ img{display:block;max-width:100%}
         <li class="reveal">
           <span class="flow-num">02</span>
           <h3>多源搜索</h3>
-          <p>歌词查询 LRCLIB，封面查询 iTunes。严格匹配失败时，降级为「纯歌名 + 时长」再试一次。</p>
+          <p>LRCLIB 精确接口优先、搜索兜底；封面查 iTunes。歌词与封面并行请求，严格匹配失败再降级「纯歌名 + 时长」。</p>
         </li>
         <li class="flow-key reveal">
           <span class="flow-num">03</span>
@@ -1269,37 +1269,121 @@ function verifyAll(c){
 
 /* ================================================================
    6. 联网搜索与匹配
+   —— 网络层：内存缓存 + 并发去重 + 按域名限速
    ================================================================ */
-async function fetchJSON(url){
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 14000);
-  try{
-    const r = await fetch(url, {signal: ctrl.signal, headers: {'Accept': 'application/json'}});
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-  } finally {
-    clearTimeout(timer);
-  }
+const netCache = new Map();       // url -> {exp, value}
+const netInflight = new Map();    // url -> Promise
+const imageCache = new Map();     // url -> Promise<{mime,data}>
+const hostSlots = new Map();      // host -> next allowed timestamp
+
+function hostThrottle(host, gapMs){
+  return async function(){
+    const now = Date.now();
+    const next = Math.max(now, hostSlots.get(host) || 0);
+    hostSlots.set(host, next + gapMs);
+    if (next > now) await sleep(next - now);
+  };
 }
-async function searchLyrics(idn){
+const throttleLRCLIB = hostThrottle('lrclib.net', 220);
+const throttleITunes = hostThrottle('itunes.apple.com', 900);
+
+async function fetchJSON(url, opts){
+  const timeout = (opts && opts.timeout) || 8000;
+  const retries = opts && typeof opts.retries === 'number' ? opts.retries : 1;
+  let last;
+  for (let attempt = 0; attempt <= retries; attempt++){
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try{
+      const r = await fetch(url, {signal: ctrl.signal, headers: {'Accept': 'application/json'}});
+      if (!r.ok){
+        const err = new Error('HTTP ' + r.status);
+        err.status = r.status;
+        err.retryable = r.status === 429 || r.status >= 500;
+        throw err;
+      }
+      return await r.json();
+    }catch(e){
+      last = e;
+      const retryable = e.name === 'AbortError' || e.retryable || e instanceof TypeError;
+      if (!retryable || attempt >= retries) throw e;
+      await sleep(500 + attempt * 500);
+    }finally{
+      clearTimeout(timer);
+    }
+  }
+  throw last;
+}
+
+async function cachedJSON(url, opts){
+  const ttl = (opts && opts.ttl) || 6 * 3600e3;
+  const throttle = opts && opts.throttle;
+  const key = 'j:' + url;
+  const hit = netCache.get(key);
+  if (hit){
+    if (hit.exp > Date.now()) return {data: hit.value, cached: true};
+    netCache.delete(key);
+  }
+  if (netInflight.has(key)) return netInflight.get(key);
+  const task = (async () => {
+    if (throttle) await throttle();
+    const data = await fetchJSON(url);
+    netCache.set(key, {exp: Date.now() + ttl, value: data});
+    // 控制内存：先清过期，再按插入顺序淘汰最旧的
+    if (netCache.size > 60){
+      const now = Date.now();
+      for (const [k, v] of netCache) if (v.exp < now) netCache.delete(k);
+      while (netCache.size > 60) netCache.delete(netCache.keys().next().value);
+    }
+    return {data, cached: false};
+  })();
+  netInflight.set(key, task);
+  try{ return await task; }finally{ netInflight.delete(key); }
+}
+
+const lrclibCandidate = x => ({
+  title: x.trackName || x.name || '',
+  artist: x.artistName || '',
+  album: x.albumName || '',
+  duration: Number(x.duration) || 0,
+  synced: x.syncedLyrics || '',
+  plain: x.plainLyrics || ''
+});
+
+async function getLyricsExact(idn, durSec, logFn){
+  if (!idn.title || !idn.artist || !durSec) return null;
+  const p = new URLSearchParams({
+    track_name: idn.title,
+    artist_name: idn.artist,
+    duration: String(Math.round(durSec))
+  });
+  if (idn.album) p.set('album_name', idn.album);
+  const {data, cached} = await cachedJSON('https://lrclib.net/api/get?' + p.toString(),
+    {ttl: 6 * 3600e3, throttle: throttleLRCLIB});
+  if (cached && logFn) logFn('LRCLIB 精确查询命中缓存');
+  return lrclibCandidate(data);
+}
+
+async function searchLyrics(idn, logFn){
   const p = new URLSearchParams({track_name: idn.title});
   if (idn.artist) p.set('artist_name', idn.artist);
-  const data = await fetchJSON('https://lrclib.net/api/search?' + p.toString());
+  const {data, cached} = await cachedJSON('https://lrclib.net/api/search?' + p.toString(),
+    {ttl: 6 * 3600e3, throttle: throttleLRCLIB});
+  if (cached && logFn) logFn('LRCLIB 搜索命中缓存');
   return (Array.isArray(data) ? data : [])
-    .map(x => ({
-      title: x.trackName || '',
-      artist: x.artistName || '',
-      album: x.albumName || '',
-      duration: Number(x.duration) || 0,
-      synced: x.syncedLyrics || '',
-      plain: x.plainLyrics || ''
-    }))
+    .map(lrclibCandidate)
     .filter(x => x.title);
 }
-async function searchCovers(idn){
+
+async function searchCovers(idn, logFn){
   const term = [idn.artist, idn.title].filter(Boolean).join(' ');
-  const data = await fetchJSON('https://itunes.apple.com/search?term=' +
-    encodeURIComponent(term) + '&entity=song&limit=12');
+  if (!term) return [];
+  const {data, cached} = await cachedJSON(
+    'https://itunes.apple.com/search?term=' + encodeURIComponent(term) +
+    '&entity=song&limit=8',
+    {ttl: 6 * 3600e3, throttle: throttleITunes}
+  );
+  if (cached && logFn) logFn('iTunes 命中缓存');
   return (data.results || [])
     .map(x => ({
       title: x.trackName || '',
@@ -1312,12 +1396,71 @@ async function searchCovers(idn){
     }))
     .filter(x => x.title && x.cover);
 }
+
 async function fetchCoverBytes(url){
-  const r = await fetch(url, {mode: 'cors'});
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const blob = await r.blob();
-  return {mime: blob.type || 'image/jpeg', data: new Uint8Array(await blob.arrayBuffer())};
+  if (imageCache.has(url)) return imageCache.get(url);
+  const task = (async () => {
+    const r = await fetch(url, {mode: 'cors'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    return {mime: blob.type || 'image/jpeg', data: new Uint8Array(await blob.arrayBuffer())};
+  })();
+  imageCache.set(url, task);
+  if (imageCache.size > 80) imageCache.delete(imageCache.keys().next().value);
+  try{ return await task; }catch(e){ imageCache.delete(url); throw e; }
 }
+
+/* —— 歌词：/api/get 精确命中优先，失败再搜索 —— */
+async function resolveLyrics(track, idn, tolMs){
+  if (track.duration > 0 && idn.artist){
+    try{
+      const c = await getLyricsExact(idn, track.duration, m => log(track, m));
+      if (c && namesOk(c.title, idn.title) &&
+          (!c.duration || Math.abs(c.duration - track.duration) * 1000 <= tolMs)){
+        log(track, 'LRCLIB 精确命中：' + c.artist + ' - ' + c.title +
+          '（' + c.duration.toFixed(1) + 's）');
+        return c;
+      }
+      log(track, 'LRCLIB 精确查询无匹配，回退到搜索');
+    }catch(e){
+      if (e.status !== 404) log(track, 'LRCLIB 精确查询失败：' + e.message, 'bad');
+    }
+  }
+  const list = await searchLyrics(idn, m => log(track, m));
+  log(track, 'LRCLIB 搜索：' + list.length + ' 条歌词候选');
+  let cand = pickStaged(list, idn, track.duration, tolMs, m => log(track, m));
+  if (!cand && idn.artist){
+    log(track, '仍无命中，改用纯歌名重搜');
+    const retry = await searchLyrics({title: idn.title, artist: ''}, m => log(track, m));
+    log(track, 'LRCLIB 搜索：' + retry.length + ' 条纯歌名候选');
+    cand = pickStaged(retry, idn, track.duration, tolMs, m => log(track, m));
+  }
+  return cand;
+}
+
+/* —— 封面：iTunes 搜索 + 下载（并行于歌词） —— */
+async function resolveCover(idn, durSec, tolMs, wantCover, logFn){
+  let list = [];
+  try{
+    list = await searchCovers(idn, logFn);
+    logFn('iTunes：' + list.length + ' 条封面候选');
+  }catch(e){
+    logFn('iTunes 请求失败：' + e.message, 'bad');
+  }
+  const cand = pickBest(list, idn, durSec, tolMs, false);
+  if (!cand) return null;
+  logFn('封面命中：' + cand.artist + ' - ' + cand.title);
+  if (!wantCover) return {cand, bytes: null};
+  try{
+    const bytes = await fetchCoverBytes(cand.cover);
+    logFn('封面已下载：' + Math.max(1, Math.round(bytes.data.length / 1024)) + ' KB');
+    return {cand, bytes};
+  }catch(e){
+    logFn('封面下载失败：' + e.message, 'bad');
+    return {cand, bytes: null};
+  }
+}
+
 function pickBest(list, idn, dur, tolMs, strictSinger){
   let best = null, bestScore = -1e9;
   for (const c of list){
@@ -1339,9 +1482,10 @@ function pickStaged(list, idn, dur, tolMs, logFn){
   logFn('严格匹配失败，改用「歌名 + 时长」重试');
   return pickBest(list, idn, dur, tolMs, false);
 }
-function evaluate(idn, durSec, cand, tolMs){
+function evaluate(idn, durSec, cand, tolMs, strictArtist){
+  const strict = strictArtist !== false;
   const titleOk = namesOk(cand.title, idn.title);
-  const artistSkipped = !idn.artist;
+  const artistSkipped = !strict || !idn.artist;
   const artistOk = artistSkipped || namesOk(cand.artist, idn.artist);
   const durationSkipped = !durSec || !cand.duration;
   const diffMs = durationSkipped ? 0 : Math.abs(cand.duration - durSec) * 1000;
@@ -1409,7 +1553,9 @@ function checksHtml(t){
   const mark = s => s === 'ok' ? '✓' : s === 'skip' ? '–' : '✕';
   const rows = [
     ['歌名', st(c.titleOk, false), (c.qTitle || '—') + ' ↔ ' + (cand.title || '—')],
-    ['歌手', st(c.artistOk, c.artistSkipped), c.artistSkipped ? '未提供歌手，跳过' : ((c.qArtist || '—') + ' ↔ ' + (cand.artist || '—'))],
+    ['歌手', st(c.artistOk, c.artistSkipped), c.artistSkipped
+      ? (c.qArtist ? '封面源按歌名 + 时长校验（歌手不强制）' : '未提供歌手，跳过')
+      : ((c.qArtist || '—') + ' ↔ ' + (cand.artist || '—'))],
     ['时长', st(c.durationOk, c.durationSkipped), c.durationSkipped ? '时长不可读，跳过' :
       ('Δ ' + (c.diffMs / 1000).toFixed(1) + 's ≤ ±' + (c.tolMs / 1000).toFixed(0) + 's')]
   ];
@@ -1436,7 +1582,7 @@ function renderDetail(){
     return;
   }
   const canWrite = !t.demo && t.raw && (t.ext === '.mp3' || t.ext === '.flac');
-  const enrichDisabled = t.busy || state.busy;
+  const enrichDisabled = t.demo || t.busy || state.busy;
   const lyr = t.match
     ? normalizeLrcHeader(t.lyrics, t.match.candidate.artist, t.match.candidate.title, t.match.candidate.album)
     : cleanLrc(t.lyrics);
@@ -1448,7 +1594,7 @@ function renderDetail(){
         '<h3 class="detail-name">' + esc(t.name) + '</h3></div>' +
       '<div class="detail-head-actions">' +
         '<button class="btn btn-small btn-solid" type="button" data-act="enrich"' + (enrichDisabled ? ' disabled' : '') + '>' +
-          (t.busy ? '处理中…' : (state.busy ? '等待中' : '联网补全')) + '</button>' +
+          (t.demo ? '示例数据' : (t.busy ? '处理中…' : (state.busy ? '等待中' : '联网补全'))) + '</button>' +
         '<button class="icon-btn" type="button" data-act="remove" title="移除">✕</button>' +
       '</div>' +
     '</div>' +
@@ -1626,6 +1772,11 @@ async function setCoverFromFile(track, file){
 }
 async function enrichTrack(track){
   if (track.busy) return;
+  if (track.demo){
+    toast('示例数据已预置结果，不发起联网请求');
+    return;
+  }
+  const started = performance.now();
   track.busy = true;
   track.status = 'busy';
   track.match = null;
@@ -1640,71 +1791,91 @@ async function enrichTrack(track){
     track.busy = false;
     track.status = 'fail';
     log(track, '✕ 无法解析歌名，请先在字段里手动填写', 'bad');
+    log(track, '用时 ' + ((performance.now() - started) / 1000).toFixed(1) + 's');
     renderAll();
     return;
   }
 
-  let lyricCand = null;
-  let coverCand = null;
-  let cover = null;
-
-  try{
-    const list = await searchLyrics(idn);
-    log(track, 'LRCLIB：' + list.length + ' 条歌词候选');
-    lyricCand = pickStaged(list, idn, track.duration, tolMs, m => log(track, m));
-    if (!lyricCand && idn.artist){
-      log(track, '仍无命中，改用纯歌名重搜');
-      const retry = await searchLyrics({title: idn.title, artist: ''});
-      log(track, 'LRCLIB：' + retry.length + ' 条纯歌名候选');
-      lyricCand = pickStaged(retry, idn, track.duration, tolMs, m => log(track, m));
-    }
-    if (lyricCand){
-      log(track, '歌词命中：' + lyricCand.artist + ' - ' + lyricCand.title +
-        '（' + lyricCand.duration.toFixed(1) + 's）');
-    }
-  }catch(e){
-    log(track, 'LRCLIB 请求失败：' + e.message, 'bad');
+  // 已经完整：直接跳过联网（勾选「覆盖已有」时仍可重跑）
+  const missing = missingOf(track);
+  if (!missing.length && !state.force){
+    track.busy = false;
+    track.status = 'done';
+    log(track, '已具备完整标签 / 封面 / 歌词，跳过联网（勾选「覆盖已有」可重跑）', 'ok');
+    log(track, '用时 ' + ((performance.now() - started) / 1000).toFixed(1) + 's');
+    renderAll();
+    return;
   }
 
-  const cid = lyricCand
-    ? {artist: lyricCand.artist, title: lyricCand.title}
-    : idn;
   const wantCover = state.force || !track.cover;
   const wantLyric = state.force || !track.lyrics;
-  try{
-    const list = await searchCovers(cid);
-    log(track, 'iTunes：' + list.length + ' 条封面候选');
-    coverCand = pickBest(list, cid, track.duration, tolMs, false);
-    if (coverCand){
-      log(track, '封面命中：' + coverCand.artist + ' - ' + coverCand.title);
-      if (wantCover){
-        cover = await fetchCoverBytes(coverCand.cover);
-        log(track, '封面已下载：' + Math.max(1, Math.round(cover.data.length / 1024)) + ' KB');
-      } else {
-        log(track, '已有封面，保留原图（勾选「覆盖已有」可替换）');
+  const logFn = (m, kind) => log(track, m, kind);
+
+  // 歌词（/get 快路径 + 搜索兜底）与封面（iTunes）并行
+  const [lyricCand, coverRes] = await Promise.all([
+    resolveLyrics(track, idn, tolMs).catch(e => {
+      log(track, '歌词源失败：' + e.message, 'bad');
+      return null;
+    }),
+    resolveCover(idn, track.duration, tolMs, wantCover, logFn).catch(e => {
+      log(track, '封面源失败：' + e.message, 'bad');
+      return null;
+    })
+  ]);
+
+  const lyricChecks = lyricCand ? evaluate(idn, track.duration, lyricCand, tolMs, true) : null;
+
+  // 只有歌词候选自身通过校验时，才用它的身份重查封面
+  let coverResult = coverRes;
+  if (lyricCand && lyricChecks.pass){
+    const titleMismatch = coverResult && coverResult.cand &&
+      !namesOk(coverResult.cand.title, lyricCand.title);
+    const needArtist = !coverResult && lyricCand.artist &&
+      (!idn.artist || !namesOk(idn.artist, lyricCand.artist));
+    if (titleMismatch || needArtist){
+      log(track, '按歌词候选重查封面：' + lyricCand.artist + ' - ' + lyricCand.title);
+      try{
+        coverResult = await resolveCover(
+          {artist: lyricCand.artist, title: lyricCand.title},
+          track.duration, tolMs, wantCover, logFn
+        );
+      }catch(e){
+        log(track, '封面重查失败：' + e.message, 'bad');
       }
     }
-  }catch(e){
-    log(track, '封面源请求失败：' + e.message, 'bad');
   }
+
+  const coverCand = coverResult && coverResult.cand;
+  const coverBytes = coverResult && coverResult.bytes;
+  const coverChecks = coverCand ? evaluate(idn, track.duration, coverCand, tolMs, false) : null;
 
   if (!lyricCand && !coverCand){
     track.busy = false;
     track.status = 'fail';
     log(track, '✕ 没有可用的匹配结果（网络受限或曲库无此歌）', 'bad');
+    log(track, '用时 ' + ((performance.now() - started) / 1000).toFixed(1) + 's');
     renderAll();
     return;
   }
 
-  const base = lyricCand || coverCand;
-  const checks = evaluate(idn, track.duration, base, tolMs);
+  // 两个候选分别校验，取通过的那个作为主结果；都不过则展示歌词候选的拒绝原因
+  let base = null, checks = null;
+  if (lyricChecks && lyricChecks.pass){ base = lyricCand; checks = lyricChecks; }
+  else if (coverChecks && coverChecks.pass){ base = coverCand; checks = coverChecks; }
+  else { base = lyricCand || coverCand; checks = lyricChecks || coverChecks; }
+
+  const usedLyrics = !!(lyricChecks && lyricChecks.pass);
+  const usedCover = !!(coverChecks && coverChecks.pass);
+  const source = [usedLyrics ? 'LRCLIB' : null, usedCover ? 'iTunes' : null]
+    .filter(Boolean).join(' + ') ||
+    (base === lyricCand ? 'LRCLIB' : 'iTunes');
   const verify = verifyAll(checks);
   track.match = {
     candidate: base,
     idn,
     checks,
     verify,
-    source: [lyricCand ? 'LRCLIB' : null, cover ? 'iTunes' : null].filter(Boolean).join(' + ') || 'LRCLIB'
+    source: source
   };
 
   if (checks.pass){
@@ -1718,22 +1889,28 @@ async function enrichTrack(track){
     fill('title', base.title);
     fill('artist', base.artist);
     fill('album', base.album);
-    if (coverCand){
+    if (usedCover && coverCand){
       fill('year', coverCand.year);
       fill('track', coverCand.track);
     }
     if (added.length) log(track, '已补齐字段：' + added.join(' / '));
-    if (lyricCand && (lyricCand.synced || lyricCand.plain)){
+    if (usedLyrics && lyricCand && (lyricCand.synced || lyricCand.plain)){
       if (wantLyric){
         track.lyrics = lyricCand.synced || lyricCand.plain;
         log(track, '歌词已接收：' + track.lyrics.split('\n').length + ' 行', 'ok');
       } else {
         log(track, '已有歌词，保留原文件（勾选「覆盖已有」可替换）');
       }
+    } else if (lyricCand && lyricChecks && !lyricChecks.pass){
+      log(track, '歌词候选未通过校验，跳过');
     }
-    if (cover){
-      setCover(track, cover);
+    if (usedCover && coverBytes){
+      setCover(track, coverBytes);
       log(track, '封面已应用', 'ok');
+    } else if (coverCand && coverChecks && !coverChecks.pass){
+      log(track, '封面候选未通过校验，跳过');
+    } else if (usedCover && coverCand && !wantCover){
+      log(track, '已有封面，保留原图（勾选「覆盖已有」可替换）');
     }
     track.status = 'done';
     log(track, '✓ 三重校验通过 · JS / JSFuck / WASM ' + (verify.agree ? '一致' : '不一致'), 'ok');
@@ -1746,9 +1923,11 @@ async function enrichTrack(track){
     log(track, '✕ 拒绝写入：' + why.join('、'), 'bad');
   }
   track.busy = false;
+  log(track, '用时 ' + ((performance.now() - started) / 1000).toFixed(1) + 's');
   renderAll();
 }
 function removeTrack(id){
+  if (state.busy){ toast('批量处理中，暂不能移除'); return; }
   const i = state.tracks.findIndex(t => t.id === id);
   if (i < 0) return;
   const t = state.tracks[i];
@@ -2135,14 +2314,22 @@ function bind(){
   $('#enrichAll').addEventListener('click', async () => {
     if (state.busy) return;
     state.busy = true;
-    updateToolbar();
-    for (const t of state.tracks.slice()){
-      if (t.demo) continue;
-      await enrichTrack(t);
-      await sleep(380);
-    }
-    state.busy = false;
     renderAll();
+    const queue = state.tracks.filter(t => !t.demo);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < queue.length){
+        const t = queue[cursor++];
+        if (!t) break;
+        await enrichTrack(t);
+      }
+    };
+    try{
+      await Promise.all(Array.from({length: Math.min(3, queue.length)}, worker));
+    }finally{
+      state.busy = false;
+      renderAll();
+    }
   });
   $('#forceInput').addEventListener('change', e => {
     state.force = e.target.checked;
