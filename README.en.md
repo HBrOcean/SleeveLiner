@@ -88,6 +88,22 @@ python sleeve_liner.py "D:/Music/" -r --lrc-encoding gbk
 python sleeve_liner.py unknown.flac --artist 陈奕迅 --title 十年
 ```
 
+## 🌐 Web version (no install)
+
+Prefer not to install Python? Use it straight from your browser:
+
+**Live: <https://sleeveliner.traesite.cn>**
+
+- One self-contained page; parsing, matching and writing all happen in browser memory — **audio is never uploaded**
+- Drag & drop or multi-select MP3 / FLAC / M4A / OGG / OPUS; **import a whole folder** for batch work
+- Online lookups only for lyrics and covers: LRCLIB (exact endpoint first) + iTunes, cached and run 3 at a time
+- **Enrich all** for batch processing, **Export all** to download each completed MP3 / FLAC copy
+- Write-back: MP3 → ID3v2.4, FLAC → VorbisComment + Picture; M4A / OGG are read-only in the browser
+- Built-in self-test: append `?selftest=1` to the URL
+- Source: [web/index.html](web/index.html) (single file, no build, no dependencies; also demonstrates JSFuck and hand-written WASM checks)
+
+Browser limits: files are only accessed through the file picker or drag & drop — a page cannot scan your disk. Exports go to the browser's download folder and never overwrite originals.
+
 ## 📂 Output
 
 - **Originals are never modified**

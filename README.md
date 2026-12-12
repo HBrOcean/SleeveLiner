@@ -87,6 +87,22 @@ python sleeve_liner.py "D:/Music/" -r --lrc-encoding gbk
 python sleeve_liner.py 无名.flac --artist 陈奕迅 --title 十年
 ```
 
+## 🌐 网页版（免安装）
+
+不想装 Python，可以直接用浏览器打开：
+
+**在线使用：<https://sleeveliner.traesite.cn>**
+
+- 单文件页面，解析、匹配、写回全部在浏览器内存中完成，**音频不会上传**
+- 拖拽或一次多选 MP3 / FLAC / M4A / OGG / OPUS；支持**选择整个文件夹**批量导入
+- 联网只查歌词与封面：LRCLIB（精确接口优先）+ iTunes，结果缓存、3 路并发
+- 「补全全部」批量处理，「全部导出」把已补全的 MP3 / FLAC 逐首下载为副本
+- 写回：MP3 → ID3v2.4，FLAC → VorbisComment + Picture；M4A / OGG 网页版只读
+- 页面内置自检：地址后加 `?selftest=1` 可查看全部本地校验结果
+- 源码：[web/index.html](web/index.html)（单文件，无构建、无依赖；页面内还包含 JSFuck 与手写 WASM 的校验演示）
+
+浏览器限制：网页只能通过文件选择框或拖拽获得本地文件授权，不能扫描磁盘；导出文件进入浏览器下载目录，不会覆盖原文件。
+
 ## 📂 输出说明
 
 - **原始文件保持不动**，绝不修改
