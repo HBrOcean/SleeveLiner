@@ -10,6 +10,7 @@ env/
 .sleeveliner_cache.json
 .sleeveliner_cover_cache/
 output/
+web/dist/
 
 # ---- 测试与示例产物 ----
 test_output*/

@@ -352,7 +352,7 @@ img{display:block;max-width:100%}
         </div>
         <dl class="stats">
           <div><dt>5</dt><dd>容器格式</dd></div>
-          <div><dt>2</dt><dd>在线音源</dd></div>
+          <div><dt>6</dt><dd>在线音源</dd></div>
           <div><dt>0</dt><dd>文件上传</dd></div>
         </dl>
       </div>
@@ -428,7 +428,7 @@ img{display:block;max-width:100%}
       </div>
 
       <p class="missing-line" style="margin-top:14px">
-        数据源：歌词 <b>LRCLIB</b>（精确接口 → 搜索兜底） · 封面 <b>iTunes</b>。结果内存缓存 6 小时，批量 3 路并发；浏览器受 CORS 限制，国内曲库的封面可能缺失，可手动上传图片补齐。
+        数据源：歌词 <b>LRCLIB</b> → <b>酷狗 / 网易云 / 酷我</b>；封面 <b>iTunes / 酷狗 / 网易云 / MusicBrainz</b>。只发送歌名、歌手、时长等查询参数，<b>音频不上传</b>。结果缓存 6 小时，批量 3 路并发。
       </p>
     </div>
   </section>
@@ -451,7 +451,7 @@ img{display:block;max-width:100%}
         <li class="reveal">
           <span class="flow-num">02</span>
           <h3>多源搜索</h3>
-          <p>LRCLIB 精确接口优先、搜索兜底；封面查 iTunes。歌词与封面并行请求，严格匹配失败再降级「纯歌名 + 时长」。</p>
+          <p>歌词先查 LRCLIB，再回退酷狗 / 网易云 / 酷我；封面并行查 iTunes、中文源与 MusicBrainz。歌词与封面同时请求，严格匹配失败再降级「纯歌名 + 时长」。</p>
         </li>
         <li class="flow-key reveal">
           <span class="flow-num">03</span>
@@ -636,6 +636,13 @@ function coreNorm(s){
   let x = String(s).replace(/[（(【\[].*?[)）】\]]/g, '');
   x = x.replace(NOISE_RE, '');
   return normKey(x);
+}
+function saneAlbum(v){
+  const s = String(v || '').trim();
+  if (!s) return '';
+  if (/^\d{1,2}:\d{2}(\.\d+)?$/.test(s)) return '';
+  if (/^\d{1,8}$/.test(s)) return '';
+  return s;
 }
 function namesOk(a, b){
   if (!a || !b) return false;
@@ -1215,6 +1222,82 @@ function hostThrottle(host, gapMs){
 const throttleLRCLIB = hostThrottle('lrclib.net', 220);
 const throttleITunes = hostThrottle('itunes.apple.com', 900);
 
+/* —— 可选后端：同源 Node 代理（中文音源 / MusicBrainz / 封面） —— */
+const backend = {checked: false, available: false, version: ''};
+
+async function detectBackend(){
+  if (backend.checked) return backend.available;
+  backend.checked = true;
+  try{
+    const r = await fetch('/api/health', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    if (j && j.ok){
+      backend.available = true;
+      backend.version = j.version || '';
+    }
+  }catch(e){
+    backend.available = false;
+  }
+  return backend.available;
+}
+
+async function backendSearch(idn, logFn){
+  if (!backend.available) return [];
+  const p = new URLSearchParams({artist: idn.artist || '', title: idn.title || ''});
+  try{
+    const {data, cached} = await cachedJSON('/api/search?' + p.toString(), {ttl: 10 * 60e3});
+    if (cached && logFn) logFn('中文源命中缓存');
+    return (data.items || []).map(x => ({...x, duration: Number(x.duration) || 0}));
+  }catch(e){
+    if (logFn) logFn('中文源请求失败：' + e.message, 'bad');
+    return [];
+  }
+}
+
+async function backendMB(idn, logFn){
+  if (!backend.available || !idn.artist || !idn.title) return [];
+  const p = new URLSearchParams({artist: idn.artist, title: idn.title});
+  try{
+    const {data} = await cachedJSON('/api/musicbrainz?' + p.toString(), {ttl: 6 * 3600e3});
+    return (data.items || []).map(x => ({...x, duration: Number(x.duration) || 0}));
+  }catch(e){
+    if (logFn) logFn('MusicBrainz 请求失败：' + e.message, 'bad');
+    return [];
+  }
+}
+
+async function backendNeteaseDetail(cand){
+  if (!backend.available || !cand || cand.sourceKey !== 'netease' || !cand.id) return cand;
+  if (cand.cover && cand.year && cand.track) return cand;
+  try{
+    const {data} = await cachedJSON(
+      '/api/netease/detail?id=' + encodeURIComponent(cand.id), {ttl: 6 * 3600e3});
+    return {
+      ...cand,
+      album: cand.album || data.album || '',
+      year: data.year || cand.year || '',
+      track: data.track || cand.track || '',
+      cover: data.cover || cand.cover || ''
+    };
+  }catch(e){
+    return cand;
+  }
+}
+
+async function backendLyric(cand, duration){
+  const p = new URLSearchParams({
+    source: cand.sourceKey,
+    id: cand.id || '',
+    accesskey: cand.accesskey || '',
+    artist: cand.artist || '',
+    title: cand.title || '',
+    duration: String(Math.round(duration || cand.duration || 0))
+  });
+  const {data} = await cachedJSON('/api/lyric?' + p.toString(), {ttl: 6 * 3600e3});
+  return (data.lyrics || '').trim() || null;
+}
+
 async function fetchJSON(url, opts){
   const timeout = (opts && opts.timeout) || 8000;
   const retries = opts && typeof opts.retries === 'number' ? opts.retries : 1;
@@ -1304,7 +1387,7 @@ async function searchLyrics(idn, logFn){
   if (cached && logFn) logFn('LRCLIB 搜索命中缓存');
   return (Array.isArray(data) ? data : [])
     .map(lrclibCandidate)
-    .filter(x => x.title);
+    .filter(x => x.title && (x.synced || x.plain));
 }
 async function searchCovers(idn, logFn){
   const ar = primaryArtist(idn.artist);
@@ -1328,21 +1411,30 @@ async function searchCovers(idn, logFn){
     }))
     .filter(x => x.title && x.cover);
 }
+function sniffImageMime(u8){
+  if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47) return 'image/png';
+  if (u8[0] === 0xFF && u8[1] === 0xD8 && u8[2] === 0xFF) return 'image/jpeg';
+  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46) return 'image/gif';
+  if (u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+      u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) return 'image/webp';
+  return 'image/jpeg';
+}
 async function fetchCoverBytes(url){
   if (imageCache.has(url)) return imageCache.get(url);
   const task = (async () => {
     const r = await fetch(url, {mode: 'cors'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const blob = await r.blob();
-    return {mime: blob.type || 'image/jpeg', data: new Uint8Array(await blob.arrayBuffer())};
+    const data = new Uint8Array(await blob.arrayBuffer());
+    return {mime: sniffImageMime(data), data};
   })();
   imageCache.set(url, task);
   if (imageCache.size > 80) imageCache.delete(imageCache.keys().next().value);
   try{ return await task; }catch(e){ imageCache.delete(url); throw e; }
 }
 
-function pickBest(list, idn, dur, tolMs, strictSinger){
-  let best = null, bestScore = -1e9;
+function rankCandidates(list, idn, dur, tolMs, strictSinger){
+  const ranked = [];
   const qNoise = hasNoise(idn.title);
   for (const c of list){
     if (!namesOk(c.title, idn.title)) continue;
@@ -1356,9 +1448,13 @@ function pickBest(list, idn, dur, tolMs, strictSinger){
     if (!qNoise && hasNoise(c.title)) score -= 1.2;
     if (!strictSinger && idn.artist && !namesOk(c.artist, idn.artist)) score -= 0.8;
     score -= diff / 1000;
-    if (score > bestScore){ bestScore = score; best = c; }
+    ranked.push({c, score});
   }
-  return best;
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked.map(x => x.c);
+}
+function pickBest(list, idn, dur, tolMs, strictSinger){
+  return rankCandidates(list, idn, dur, tolMs, strictSinger)[0] || null;
 }
 function pickStaged(list, idn, dur, tolMs, logFn){
   const strict = pickBest(list, idn, dur, tolMs, true);
@@ -1390,9 +1486,12 @@ async function resolveLyrics(track, idn, tolMs){
         track.duration, m => log(track, m));
       if (c && namesOk(c.title, idn.title) &&
           (!c.duration || Math.abs(c.duration - track.duration) * 1000 <= tolMs)){
-        log(track, 'LRCLIB 精确命中：' + c.artist + ' - ' + c.title +
-          '（' + c.duration.toFixed(1) + 's）');
-        return c;
+        if (c.synced || c.plain){
+          log(track, 'LRCLIB 精确命中：' + c.artist + ' - ' + c.title +
+            '（' + c.duration.toFixed(1) + 's）');
+          return c;
+        }
+        log(track, 'LRCLIB 该条目无歌词（可能标记为纯音乐），继续尝试其它源');
       }
       log(track, 'LRCLIB 精确查询无匹配，回退到搜索');
     }catch(e){
@@ -1409,29 +1508,84 @@ async function resolveLyrics(track, idn, tolMs){
     log(track, 'LRCLIB 搜索：' + retry.length + ' 条纯歌名候选');
     cand = pickStaged(retry, idn, track.duration, tolMs, m => log(track, m));
   }
+  if (cand && !(cand.synced || cand.plain)) cand = null;
+  if (cand && evaluate(idn, track.duration, cand, tolMs, true).pass) return cand;
+  if (!backend.available) return cand;
+
+  log(track, 'LRCLIB 无可用结果，回退中文歌词源（酷狗 / 网易云 / 酷我）');
+  const zh = await backendSearch(idn, m => log(track, m));
+  let ranked = rankCandidates(zh, idn, track.duration, tolMs, true);
+  if (!ranked.length) ranked = rankCandidates(zh, idn, track.duration, tolMs, false);
+  const tried = new Set();
+  let attempts = 0;
+  for (const c of ranked){
+    if (!c.id || !['kugou', 'netease', 'kuwo'].includes(c.sourceKey)) continue;
+    if (!evaluate(idn, track.duration, c, tolMs, true).pass) continue;
+    if (attempts >= 5) break;
+    const key = c.sourceKey + ':' + c.id;
+    if (tried.has(key)) continue;
+    tried.add(key);
+    attempts++;
+    try{
+      const lyrics = await backendLyric(c, track.duration);
+      if (lyrics){
+        log(track, '中文源歌词命中：' + (c.source || '') + ' · ' + c.artist + ' - ' + c.title);
+        return {...c, synced: lyrics, plain: ''};
+      }
+    }catch(e){
+      /* 该候选没有歌词，继续下一个 */
+    }
+  }
   return cand;
 }
-/* —— 封面：iTunes（与歌词并行） —— */
+/* —— 封面：iTunes + 中文源 + MusicBrainz（与歌词并行） —— */
 async function resolveCover(idn, durSec, tolMs, wantCover, logFn){
-  let list = [];
-  try{
-    list = await searchCovers(idn, logFn);
-    logFn('iTunes：' + list.length + ' 条封面候选');
-  }catch(e){
-    logFn('iTunes 请求失败：' + e.message, 'bad');
+  const jobs = [
+    searchCovers(idn, logFn).catch(e => {
+      logFn('iTunes 请求失败：' + e.message, 'bad');
+      return [];
+    })
+  ];
+  if (backend.available){
+    jobs.push(backendSearch(idn, logFn));
+    jobs.push(backendMB(idn, logFn));
   }
-  const cand = pickBest(list, idn, durSec, tolMs, false);
-  if (!cand) return null;
-  logFn('封面命中：' + cand.artist + ' - ' + cand.title);
-  if (!wantCover) return {cand, bytes: null};
-  try{
-    const bytes = await fetchCoverBytes(cand.cover);
-    logFn('封面已下载：' + Math.max(1, Math.round(bytes.data.length / 1024)) + ' KB');
-    return {cand, bytes};
-  }catch(e){
-    logFn('封面下载失败：' + e.message, 'bad');
-    return {cand, bytes: null};
+  const groups = await Promise.all(jobs);
+  const all = [];
+  const seen = new Set();
+  for (const list of groups){
+    for (const c of list || []){
+      const key = (c.sourceKey || c.source || '') + '|' + (c.id || c.title) + '|' + (c.artist || '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push(c);
+    }
   }
+  const ranked = rankCandidates(all, idn, durSec, tolMs, true);
+  logFn('封面候选：' + all.length + ' 条（iTunes' +
+    (backend.available ? ' / 中文源 / MusicBrainz' : '') + '）');
+  if (!ranked.length){
+    logFn('封面候选歌手不符，已跳过');
+    return null;
+  }
+
+  let fallback = null;
+  for (const raw of ranked.slice(0, 6)){
+    let cand = raw;
+    if (cand.sourceKey === 'netease') cand = await backendNeteaseDetail(cand);
+    if (!fallback) fallback = cand;
+    if (!cand.cover) continue;
+    if (!wantCover) return {cand, bytes: null};
+    try{
+      const bytes = await fetchCoverBytes(cand.cover);
+      logFn('封面命中：' + cand.artist + ' - ' + cand.title + ' · ' + (cand.source || ''));
+      logFn('封面已下载：' + Math.max(1, Math.round(bytes.data.length / 1024)) + ' KB');
+      return {cand, bytes};
+    }catch(e){
+      logFn('封面下载失败（' + (cand.source || '') + '）：' + e.message, 'bad');
+    }
+  }
+  return {cand: fallback || ranked[0], bytes: null};
 }
 
 /* ================================================================
@@ -1706,6 +1860,9 @@ async function enrichTrack(track){
   track.log = [];
   renderAll();
 
+  await detectBackend();
+  if (backend.available) log(track, '多源代理已连接：酷狗 / 网易云 / 酷我 / MusicBrainz');
+
   let idn = identityOf(track);
   const tolMs = state.tol * 1000;
   log(track, '身份解析：' + (idn.artist || '未知歌手') + ' / ' + (idn.title || '未知歌名') +
@@ -1805,8 +1962,11 @@ async function enrichTrack(track){
 
   const usedLyrics = !!(lyricChecks && lyricChecks.pass);
   const usedCover = !!(coverChecks && coverChecks.pass);
-  const source = [usedLyrics ? 'LRCLIB' : null, usedCover ? 'iTunes' : null]
-    .filter(Boolean).join(' + ') || (base === lyricCand ? 'LRCLIB' : 'iTunes');
+  const srcNames = [];
+  if (usedLyrics) srcNames.push(lyricCand.source || 'LRCLIB');
+  if (usedCover) srcNames.push(coverCand.source || 'iTunes');
+  const source = srcNames.filter((v, i, a) => a.indexOf(v) === i).join(' + ') ||
+    (base && base.source) || (base === lyricCand ? 'LRCLIB' : 'iTunes');
   const verify = verifyAll(checks);
   track.match = {candidate: base, idn, checks, verify, source, strictArtist: base === lyricCand};
 
@@ -1820,7 +1980,7 @@ async function enrichTrack(track){
     };
     fill('title', base.title);
     fill('artist', base.artist);
-    fill('album', base.album);
+    fill('album', saneAlbum(base.album));
     if (usedCover && coverCand){
       fill('year', coverCand.year);
       fill('track', coverCand.track);
@@ -1844,8 +2004,21 @@ async function enrichTrack(track){
     } else if (usedCover && coverCand && !wantCover){
       log(track, '已有封面，保留原图（勾选「覆盖已有」可替换）');
     }
-    track.status = 'done';
-    log(track, '✓ 三重校验通过 · JS / JSFuck / WASM ' + (verify.agree ? '一致' : '不一致'), 'ok');
+    const lyricsApplied = usedLyrics && (!wantLyric || !!track.lyrics);
+    const coverApplied = usedCover && (!wantCover || !!coverBytes);
+    if (!lyricsApplied && !coverApplied){
+      track.status = 'fail';
+      log(track, '✕ 未获得可写入的封面或歌词（仅元数据可用）', 'bad');
+    } else {
+      const appliedSrc = [];
+      if (lyricsApplied) appliedSrc.push(lyricCand.source || 'LRCLIB');
+      if (coverApplied) appliedSrc.push(coverCand.source || 'iTunes');
+      if (appliedSrc.length){
+        track.match.source = appliedSrc.filter((v, i, a) => a.indexOf(v) === i).join(' + ');
+      }
+      track.status = 'done';
+      log(track, '✓ 三重校验通过 · JS / JSFuck / WASM ' + (verify.agree ? '一致' : '不一致'), 'ok');
+    }
   } else {
     track.status = 'fail';
     const why = [];
@@ -1973,17 +2146,17 @@ function loadDemo(){
     cover: null, lyrics: '', match: null, log: [], status: 'idle', busy: false
   };
   const idn = identityOf(t);
-  const cand = {title:'茉莉花', artist:'江苏民歌', album:'中国民歌选', duration:258, source:'LRCLIB + iTunes'};
+  const cand = {title:'茉莉花', artist:'江苏民歌', album:'中国民歌选', duration:258, source:'LRCLIB + 酷狗'};
   const checks = evaluate(idn, t.duration, cand, state.tol * 1000, true);
   t.cover = {mime: 'image/svg+xml', data: null, url: demoCoverUrl()};
   t.lyrics = DEMO_LYRICS;
-  t.match = {candidate: cand, idn, checks, verify: verifyAll(checks), source: 'LRCLIB + iTunes'};
+  t.match = {candidate: cand, idn, checks, verify: verifyAll(checks), source: 'LRCLIB + 酷狗'};
   t.status = checks.pass ? 'done' : 'fail';
   t.log = [
     {t: nowTime(), msg: '读取 01 - 江苏民歌 - 茉莉花.mp3（示例）', kind: ''},
     {t: nowTime(), msg: '身份解析：江苏民歌 / 茉莉花 / 258.0s', kind: ''},
     {t: nowTime(), msg: 'LRCLIB 精确命中：江苏民歌 - 茉莉花（258.0s）', kind: ''},
-    {t: nowTime(), msg: 'iTunes：8 条封面候选', kind: ''},
+    {t: nowTime(), msg: '多源：8 条封面候选', kind: ''},
     {t: nowTime(), msg: '封面命中：江苏民歌 - 茉莉花', kind: ''},
     {t: nowTime(), msg: '✓ 三重校验通过 · JS / JSFuck / WASM 一致', kind: 'ok'}
   ];

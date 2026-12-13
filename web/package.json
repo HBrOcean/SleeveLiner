@@ -1,0 +1,13 @@
+{
+  "name": "sleeveliner-web",
+  "version": "0.2.6.1",
+  "private": true,
+  "description": "SleeveLiner browser edition with a query-only metadata proxy",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

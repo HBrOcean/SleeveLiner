@@ -93,15 +93,16 @@ python sleeve_liner.py 无名.flac --artist 陈奕迅 --title 十年
 
 **在线使用：<https://sleeveliner.traesite.cn>**
 
-- 单文件页面，解析、匹配、写回全部在浏览器内存中完成，**音频不会上传**
+- 前端仍是单文件页面，解析、校验与写回全部在浏览器内存中完成，**音频不会上传**
+- 同源 Node 查询代理（`web/server.js`，零依赖）负责访问浏览器直连不了的中文音源；只转发歌名 / 歌手 / 时长等查询参数，拒绝任何音频上传
+- 歌词：LRCLIB → 酷狗 / 网易云 / 酷我；封面：iTunes / 酷狗 / 网易云 / MusicBrainz
 - 拖拽或一次多选 MP3 / FLAC / M4A / OGG / OPUS；支持**选择整个文件夹**批量导入
-- 联网只查歌词与封面：LRCLIB（精确接口优先）+ iTunes，结果缓存、3 路并发
 - 「补全全部」批量处理，「全部导出」把已补全的 MP3 / FLAC 逐首下载为副本
 - 写回：MP3 → ID3v2.4，FLAC → VorbisComment + Picture；M4A / OGG 网页版只读
 - 页面内置自检：地址后加 `?selftest=1` 可查看全部本地校验结果
-- 源码：[web/index.html](web/index.html)（单文件，无构建、无依赖；页面内还包含 JSFuck 与手写 WASM 的校验演示）
+- 源码：[web/index.html](web/index.html)（单文件前端）+ [web/server.js](web/server.js)（查询代理）；本地运行：`cd web && npm start`
 
-浏览器限制：网页只能通过文件选择框或拖拽获得本地文件授权，不能扫描磁盘；导出文件进入浏览器下载目录，不会覆盖原文件。
+浏览器限制：网页只能通过文件选择框或拖拽获得本地文件授权，不能扫描磁盘；导出文件进入浏览器下载目录，不会覆盖原文件。没有 Node 代理时页面仍可打开，但只能使用 LRCLIB 与 iTunes。
 
 ## 📂 输出说明
 

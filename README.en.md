@@ -94,15 +94,16 @@ Prefer not to install Python? Use it straight from your browser:
 
 **Live: <https://sleeveliner.traesite.cn>**
 
-- One self-contained page; parsing, matching and writing all happen in browser memory — **audio is never uploaded**
+- The front end is still a single page; parsing, verification and writing happen in browser memory — **audio is never uploaded**
+- A same-origin, zero-dependency Node proxy ([web/server.js](web/server.js)) reaches the Chinese sources browsers cannot call directly; it only forwards query parameters and rejects audio uploads
+- Lyrics: LRCLIB → Kugou / NetEase / Kuwo; covers: iTunes / Kugou / NetEase / MusicBrainz
 - Drag & drop or multi-select MP3 / FLAC / M4A / OGG / OPUS; **import a whole folder** for batch work
-- Online lookups only for lyrics and covers: LRCLIB (exact endpoint first) + iTunes, cached and run 3 at a time
 - **Enrich all** for batch processing, **Export all** to download each completed MP3 / FLAC copy
 - Write-back: MP3 → ID3v2.4, FLAC → VorbisComment + Picture; M4A / OGG are read-only in the browser
 - Built-in self-test: append `?selftest=1` to the URL
-- Source: [web/index.html](web/index.html) (single file, no build, no dependencies; also demonstrates JSFuck and hand-written WASM checks)
+- Source: [web/index.html](web/index.html) (single-page front end) + [web/server.js](web/server.js) (query proxy). Run locally with `cd web && npm start`
 
-Browser limits: files are only accessed through the file picker or drag & drop — a page cannot scan your disk. Exports go to the browser's download folder and never overwrite originals.
+Browser limits: files are only accessed through the file picker or drag & drop — a page cannot scan your disk. Exports go to the browser's download folder and never overwrite originals. Without the Node proxy the page still works, but only LRCLIB and iTunes are available.
 
 ## 📂 Output
 
