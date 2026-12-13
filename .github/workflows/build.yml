@@ -209,7 +209,7 @@ jobs:
             target: --win nsis
             artifact: SleeveLiner-desktop-windows
             pattern: desktop/release/*.exe
-          - os: macos-14
+          - os: macos-latest
             cli_artifact: sleeve_liner-macos
             cli_binary: sleeve_liner
             target: --mac dmg
