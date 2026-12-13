@@ -72,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             artifact: sleeve_liner-linux
             binary: sleeve_liner
           - os: windows-latest
@@ -129,7 +129,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             artifact: SleeveLinerGUI-linux
             binary: SleeveLinerGUI
           - os: windows-latest
@@ -194,11 +194,80 @@ jobs:
           path: dist/SleeveLiner-source.zip
           if-no-files-found: error
 
+  # Electron + TypeScript 桌面安装包：内置对应平台的 CLI 引擎
+  build-desktop:
+    name: Build desktop (${{ matrix.os }})
+    needs: [test, lint, build-binary]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            cli_artifact: sleeve_liner-windows
+            cli_binary: sleeve_liner.exe
+            target: --win nsis
+            artifact: SleeveLiner-desktop-windows
+            pattern: desktop/release/*.exe
+          - os: macos-14
+            cli_artifact: sleeve_liner-macos
+            cli_binary: sleeve_liner
+            target: --mac dmg
+            artifact: SleeveLiner-desktop-macos
+            pattern: desktop/release/*.dmg
+          - os: ubuntu-22.04
+            cli_artifact: sleeve_liner-linux
+            cli_binary: sleeve_liner
+            target: --linux AppImage
+            artifact: SleeveLiner-desktop-linux
+            pattern: desktop/release/*.AppImage
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download CLI engine
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.cli_artifact }}
+          path: desktop/bin
+
+      - name: Prepare engine
+        shell: bash
+        run: |
+          ls -la desktop/bin
+          chmod +x "desktop/bin/${{ matrix.cli_binary }}" || true
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Build TypeScript
+        working-directory: desktop
+        run: npm run build
+
+      - name: Package installer
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder ${{ matrix.target }} --publish never
+
+      - name: Upload desktop installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.pattern }}
+          if-no-files-found: error
+
   # 打 v* tag 时：自动创建 Release，附上各平台可执行文件与源码包
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build-binary, build-gui, build-source]
+    needs: [build-binary, build-gui, build-source, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -218,6 +287,9 @@ jobs:
           cp artifacts/SleeveLinerGUI-windows/SleeveLinerGUI.exe out/SleeveLinerGUI-windows.exe
           cp artifacts/SleeveLinerGUI-macos/SleeveLinerGUI       out/SleeveLinerGUI-macos
           cp artifacts/SleeveLiner-source/SleeveLiner-source.zip out/
+          cp artifacts/SleeveLiner-desktop-windows/*.exe          out/
+          cp artifacts/SleeveLiner-desktop-macos/*.dmg            out/
+          cp artifacts/SleeveLiner-desktop-linux/*.AppImage       out/
           ls -la out
 
       - name: Create GitHub Release

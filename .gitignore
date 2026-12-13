@@ -12,6 +12,13 @@ env/
 output/
 web/dist/
 
+# ---- Desktop (Electron / TypeScript) ----
+desktop/node_modules/
+desktop/dist/
+desktop/release/
+desktop/bin/*
+!desktop/bin/.gitkeep
+
 # ---- 测试与示例产物 ----
 test_output*/
 test_*/

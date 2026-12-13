@@ -104,6 +104,33 @@ python sleeve_liner.py 无名.flac --artist 陈奕迅 --title 十年
 
 浏览器限制：网页只能通过文件选择框或拖拽获得本地文件授权，不能扫描磁盘；导出文件进入浏览器下载目录，不会覆盖原文件。没有 Node 代理时页面仍可打开，但只能使用 LRCLIB 与 iTunes。
 
+## 🖥️ 桌面版（Electron + TypeScript）
+
+`desktop/` 是新的桌面应用：界面用 **TypeScript** 编写，**Electron** 打包成真正的安装包；内置对应平台的 `sleeve_liner` 引擎，用户不需要安装 Python。
+
+- 原生「选择文件 / 文件夹」对话框，也支持拖拽
+- 批量补全、实时进度、彩色日志、随时停止
+- 一键打开输出目录；原文件始终不动
+- 安装包：Windows NSIS、macOS DMG、Linux AppImage（发布时附在 Release 中）
+
+本地开发：
+
+```bash
+cd desktop
+npm install
+npm start
+```
+
+打包安装包：
+
+```bash
+npm run dist:win    # Windows 安装包
+npm run dist:mac    # macOS DMG
+npm run dist:linux  # Linux AppImage
+```
+
+如果 `desktop/bin/` 里没有内置引擎，开发模式会自动回退到本机的 `python3 sleeve_liner.py`。
+
 ## 📂 输出说明
 
 - **原始文件保持不动**，绝不修改

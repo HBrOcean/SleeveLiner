@@ -105,6 +105,33 @@ Prefer not to install Python? Use it straight from your browser:
 
 Browser limits: files are only accessed through the file picker or drag & drop — a page cannot scan your disk. Exports go to the browser's download folder and never overwrite originals. Without the Node proxy the page still works, but only LRCLIB and iTunes are available.
 
+## 🖥️ Desktop app (Electron + TypeScript)
+
+`desktop/` is a native desktop app: the UI is written in **TypeScript**, packaged with **Electron**; it bundles the platform's `sleeve_liner` engine, so users do not need Python installed.
+
+- Native file / folder pickers, plus drag & drop
+- Batch enrichment, live progress, colored log, stop anytime
+- One-click open of the output folder; originals are never modified
+- Installers: Windows NSIS, macOS DMG, Linux AppImage (attached to Releases)
+
+Run locally:
+
+```bash
+cd desktop
+npm install
+npm start
+```
+
+Build installers:
+
+```bash
+npm run dist:win    # Windows installer
+npm run dist:mac    # macOS DMG
+npm run dist:linux  # Linux AppImage
+```
+
+If `desktop/bin/` has no bundled engine, development mode falls back to the local `python3 sleeve_liner.py`.
+
 ## 📂 Output
 
 - **Originals are never modified**
